@@ -64,6 +64,7 @@ from starlette.types import Receive, Scope, Send
 # First-Party
 from mcpgateway.cache.global_config_cache import global_config_cache
 from mcpgateway.common.models import LogLevel
+from mcpgateway.common.validators import validate_meta_data as _validate_meta_data
 from mcpgateway.config import settings
 from mcpgateway.db import SessionLocal
 from mcpgateway.middleware.rbac import _ACCESS_DENIED_MSG
@@ -1157,6 +1158,22 @@ async def _validate_streamable_session_access(
     return False, HTTP_403_FORBIDDEN, "Session owner metadata unavailable"
 
 
+def _build_paginated_params(meta: Optional[Any]) -> Optional[PaginatedRequestParams]:
+    """Build a ``PaginatedRequestParams`` carrying ``_meta`` when provided.
+
+    Args:
+        meta: Request metadata (_meta) from the original MCP request, or ``None``.
+
+    Returns:
+        A ``PaginatedRequestParams`` instance with ``_meta`` set, or ``None`` when *meta* is falsy.
+    """
+    if not meta:
+        return None
+    # CWE-532: log only key names, never values which may carry PII/tokens
+    logger.debug("Forwarding _meta to remote gateway (keys: %s)", sorted(meta.keys()) if isinstance(meta, dict) else type(meta).__name__)
+    return PaginatedRequestParams(_meta=meta)
+
+
 async def _proxy_list_tools_to_gateway(gateway: Any, request_headers: dict, user_context: dict, meta: Optional[Any] = None) -> List[types.Tool]:  # pylint: disable=unused-argument
     """Proxy tools/list request directly to remote MCP gateway using MCP SDK.
 
@@ -1194,14 +1211,8 @@ async def _proxy_list_tools_to_gateway(gateway: Any, request_headers: dict, user
             async with ClientSession(read_stream, write_stream) as session:
                 await session.initialize()
 
-                # Prepare params with _meta if provided
-                params = None
-                if meta:
-                    params = PaginatedRequestParams(_meta=meta)
-                    logger.debug("Forwarding _meta to remote gateway: %s", meta)
-
                 # List tools with _meta forwarded
-                result = await session.list_tools(params=params)
+                result = await session.list_tools(params=_build_paginated_params(meta))
                 return result.tools
 
     except Exception as e:
@@ -1243,21 +1254,16 @@ async def _proxy_list_resources_to_gateway(gateway: Any, request_headers: dict, 
 
         logger.info("Proxying resources/list to gateway %s at %s", gateway.id, gateway.url)
         if meta:
-            logger.debug("Forwarding _meta to remote gateway: %s", meta)
+            # CWE-532: log only key names, never values which may carry PII/tokens
+            logger.debug("Forwarding _meta to remote gateway (keys: %s)", sorted(meta.keys()) if isinstance(meta, dict) else type(meta).__name__)
 
         # Use MCP SDK to connect and list resources
         async with streamablehttp_client(url=gateway.url, headers=headers, timeout=settings.mcpgateway_direct_proxy_timeout) as (read_stream, write_stream, _get_session_id):
             async with ClientSession(read_stream, write_stream) as session:
                 await session.initialize()
 
-                # Prepare params with _meta if provided
-                params = None
-                if meta:
-                    params = PaginatedRequestParams(_meta=meta)
-                    logger.debug("Forwarding _meta to remote gateway: %s", meta)
-
                 # List resources with _meta forwarded
-                result = await session.list_resources(params=params)
+                result = await session.list_resources(params=_build_paginated_params(meta))
 
                 logger.info("Received %s resources from gateway %s", len(result.resources), gateway.id)
                 return result.resources
@@ -1309,7 +1315,8 @@ async def _proxy_read_resource_to_gateway(gateway: Any, resource_uri: str, user_
 
         logger.info("Proxying resources/read for %s to gateway %s at %s", resource_uri, gateway.id, gateway.url)
         if meta:
-            logger.debug("Forwarding _meta to remote gateway: %s", meta)
+            # CWE-532: log only key names, never values which may carry PII/tokens
+            logger.debug("Forwarding _meta to remote gateway (keys: %s)", sorted(meta.keys()) if isinstance(meta, dict) else type(meta).__name__)
 
         # Use MCP SDK to connect and read resource
         async with streamablehttp_client(url=gateway.url, headers=headers, timeout=settings.mcpgateway_direct_proxy_timeout) as (read_stream, write_stream, _get_session_id):
@@ -1319,8 +1326,10 @@ async def _proxy_read_resource_to_gateway(gateway: Any, resource_uri: str, user_
                 # Prepare request params with _meta if provided
                 if meta:
                     # Create params and inject _meta
+                    # by_alias=True ensures the alias "_meta" key is written so
+                    # model_validate resolves it correctly (fixes CWE-20 silent drop)
                     request_params = ReadResourceRequestParams(uri=resource_uri)
-                    request_params_dict = request_params.model_dump()
+                    request_params_dict = request_params.model_dump(by_alias=True)
                     request_params_dict["_meta"] = meta
 
                     # Send request with _meta
@@ -1338,6 +1347,40 @@ async def _proxy_read_resource_to_gateway(gateway: Any, resource_uri: str, user_
     except Exception as e:
         logger.exception("Error proxying resources/read to gateway %s for resource %s: %s", gateway.id, resource_uri, e)
         return []
+
+
+def _truthy_is_error(result: Any) -> bool:
+    """Return ``True`` when ``result`` represents an MCP error response.
+
+    Centralises the #4202 egress check so both the local and pooled
+    branches of :func:`call_tool` read ``is_error`` identically, and so
+    the mitigation for MagicMock-attribute pollution in the test suite
+    lives in one place. Semantics:
+
+    - A real ``mcpgateway.common.models.ToolResult`` has ``is_error`` as a
+      typed ``bool`` with default ``False`` — ``result.is_error is True``
+      and ``bool(result.is_error)`` agree, so either form is correct in
+      production.
+    - A ``unittest.mock.MagicMock`` auto-materialises attributes as truthy
+      ``MagicMock`` objects. ``bool(mock.is_error)`` reports ``True``
+      even when the test author didn't explicitly set the attribute,
+      which used to silently route success-path transport tests into the
+      ``CallToolResult`` short-circuit branch. The ``is True`` identity
+      check rejects that shape.
+    - The identity check does silently coerce truthy non-``True`` values
+      (e.g. ``1``, ``"true"``) to ``False``. That's acceptable because
+      production ``ToolResult.is_error`` is typed ``bool`` and the
+      failure mode of a misbehaving upstream producing a truthy non-bool
+      is already caught at the ``_coerce_to_tool_result`` boundary.
+
+    Args:
+        result: Upstream tool result (ToolResult, MCP SDK CallToolResult,
+            MagicMock, or any duck-typed carrier).
+
+    Returns:
+        ``True`` only when ``result.is_error`` is literally ``True``.
+    """
+    return getattr(result, "is_error", False) is True
 
 
 @mcp_app.call_tool(validate_input=False)
@@ -1550,6 +1593,25 @@ async def call_tool(name: str, arguments: dict) -> Union[
 
                 unstructured = _rehydrate_content_items(result_data.get("content", []))
                 structured = result_data.get("structuredContent") or result_data.get("structured_content")
+                if not isinstance(structured, dict):
+                    structured = None
+                is_error = bool(result_data.get("isError") or result_data.get("is_error"))
+                if is_error:
+                    # Preserve the upstream error payload verbatim (#4202). Wrap
+                    # in CallToolResult so the MCP SDK's server-side
+                    # ``isinstance(results, types.CallToolResult)`` short-circuit
+                    # (in ``mcp.server.lowlevel.server``) skips re-validation
+                    # and doesn't clobber the message with "Output validation
+                    # error: outputSchema defined but no structured output
+                    # returned".
+                    return types.CallToolResult(
+                        content=unstructured,
+                        structuredContent=structured,
+                        isError=True,
+                    )
+                # Success path: return the list/tuple shape so the MCP SDK's
+                # server-side validator runs and enforces the tool's
+                # outputSchema against the structured payload.
                 if structured:
                     return (unstructured, structured)
                 return unstructured
@@ -1674,15 +1736,39 @@ async def call_tool(name: str, arguments: dict) -> Union[
                 structured = None
 
             # Fallback to by-alias dump (in case the result is a pydantic model with alias fields)
-            if structured is None:
+            if not isinstance(structured, dict):
                 try:
-                    structured = result.model_dump(by_alias=True).get("structuredContent") if hasattr(result, "model_dump") else None
+                    dump = result.model_dump(by_alias=True) if hasattr(result, "model_dump") else {}
+                    structured = dump.get("structuredContent") if isinstance(dump, dict) else None
                 except Exception:
                     structured = None
 
+            # MCP CallToolResult.structuredContent accepts dict or None only;
+            # reject anything else (e.g. stray MagicMocks in tests, bad shapes).
+            if not isinstance(structured, dict):
+                structured = None
+
+            is_error = _truthy_is_error(result)
+
+            if is_error:
+                # Preserve the upstream error payload verbatim (#4202). Wrap
+                # in CallToolResult so the MCP SDK's server-side
+                # ``isinstance(results, types.CallToolResult)`` short-circuit
+                # (in ``mcp.server.lowlevel.server``) skips re-validation
+                # and doesn't clobber the message with "Output validation
+                # error: outputSchema defined but no structured output
+                # returned".
+                return types.CallToolResult(
+                    content=unstructured,
+                    structuredContent=structured,
+                    isError=True,
+                )
+
+            # Success path: return the list/tuple shape so the MCP SDK's
+            # server-side validator runs and enforces the tool's
+            # outputSchema against the structured payload.
             if structured:
                 return (unstructured, structured)
-
             return unstructured
     except Exception as e:
         logger.exception("Error calling tool '%s': %s", name, e)
@@ -2344,23 +2430,20 @@ async def read_resource(resource_uri: str) -> Union[str, bytes]:
                         return ""
 
                     # Direct proxy mode: forward request to remote MCP server
-                    # Get _meta from request context if available
-                    meta = None
-                    try:
-                        request_ctx = mcp_app.request_context
-                        meta = request_ctx.meta
-                        logger.info(
-                            "Using direct_proxy mode for resources/read %s, server %s, gateway %s (from %s header), forwarding _meta: %s",
-                            resource_uri,
-                            server_id,
-                            gateway.id,
-                            GATEWAY_ID_HEADER,
-                            meta,
-                        )
-                    except (LookupError, AttributeError) as e:
-                        logger.debug("No request context available for _meta extraction: %s", e)
-
-                    contents = await _proxy_read_resource_to_gateway(gateway, str(resource_uri), user_context, meta)
+                    # SECURITY: CWE-532 protection - Log only meta_data key names, NEVER values
+                    # Metadata may contain PII, authentication tokens, or sensitive context that
+                    # MUST NOT be written to logs. This is a critical security control.
+                    logger.debug(
+                        "Using direct_proxy mode for resources/read %s, server %s, gateway %s (from %s header), forwarding _meta keys: %s",
+                        resource_uri,
+                        server_id,
+                        gateway.id,
+                        GATEWAY_ID_HEADER,
+                        sorted(meta_data.keys()) if meta_data else None,
+                    )
+                    # CWE-400: validate _meta limits before network I/O (bypassed in direct-proxy branch)
+                    _validate_meta_data(meta_data)
+                    contents = await _proxy_read_resource_to_gateway(gateway, str(resource_uri), user_context, meta_data)
                     if contents:
                         # Return first content (text or blob)
                         first_content = contents[0]
