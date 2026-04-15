@@ -51,21 +51,15 @@ export function AppSidebar() {
       </SidebarHeader>
       <SidebarContent>
         <SidebarGroup>
-          <SidebarGroupLabel>
-            {intl.formatMessage({ id: "navigation.label" })}
-          </SidebarGroupLabel>
+          <SidebarGroupLabel>{intl.formatMessage({ id: "navigation.label" })}</SidebarGroupLabel>
           <SidebarGroupContent>
             <SidebarMenu>
               {NAV_ITEMS.map(({ labelKey, path: itemPath }) => {
                 const isActive =
-                  path === itemPath ||
-                  (itemPath !== "/app/" && path.startsWith(itemPath));
+                  path === itemPath || (itemPath !== "/app/" && path.startsWith(itemPath));
                 return (
                   <SidebarMenuItem key={itemPath}>
-                    <SidebarMenuButton
-                      isActive={isActive}
-                      onClick={() => navigate(itemPath)}
-                    >
+                    <SidebarMenuButton isActive={isActive} onClick={() => navigate(itemPath)}>
                       <span>{intl.formatMessage({ id: labelKey })}</span>
                     </SidebarMenuButton>
                   </SidebarMenuItem>
