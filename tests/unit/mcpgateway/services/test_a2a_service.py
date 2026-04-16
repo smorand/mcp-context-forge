@@ -2140,7 +2140,7 @@ class TestInvokeAgentEdgeCases:
         mock_fresh_db.return_value.__exit__.return_value = None
         mock_metrics_fn.return_value = MagicMock()
 
-        result = await service.invoke_agent(mock_db, "ag", {"method": "message/send", "params": {}})
+        await service.invoke_agent(mock_db, "ag", {"method": "message/send", "params": {}})
         headers_used = mock_client.post.call_args.kwargs["headers"]
         assert headers_used.get("X-Key") == "val"
 
@@ -2178,7 +2178,7 @@ class TestInvokeAgentEdgeCases:
         mock_fresh_db.return_value.__exit__.return_value = None
         mock_metrics_fn.return_value = MagicMock()
 
-        result = await service.invoke_agent(mock_db, "ag", {"test": "data"}, interaction_type="query")
+        await service.invoke_agent(mock_db, "ag", {"test": "data"}, interaction_type="query")
         post_data = mock_client.post.call_args.kwargs["json"]
         assert "interaction_type" in post_data
         assert post_data["protocol_version"] == "2.0"
@@ -2373,7 +2373,7 @@ class TestInvokeAgentEdgeCases:
         mock_fresh_db.return_value.__exit__.return_value = None
         mock_metrics_fn.return_value = MagicMock()
 
-        result = await service.invoke_agent(mock_db, "ag", {})
+        await service.invoke_agent(mock_db, "ag", {})
         # Verify the URL was modified with query params
         call_url = mock_client.post.call_args[0][0]
         assert "api_key=secret123" in call_url
@@ -2563,7 +2563,7 @@ class TestConvertAgentToRead:
         mock_validated = MagicMock()
         mock_validated.masked.return_value = mock_validated
         with patch.object(A2AAgentRead, "model_validate", return_value=mock_validated):
-            result = service.convert_agent_to_read(agent, db=mock_db)
+            service.convert_agent_to_read(agent, db=mock_db)
         service._get_team_name.assert_called_once()
 
     def test_with_metrics(self, service):
@@ -2580,7 +2580,7 @@ class TestConvertAgentToRead:
         mock_validated = MagicMock()
         mock_validated.masked.return_value = mock_validated
         with patch.object(A2AAgentRead, "model_validate", return_value=mock_validated) as mock_mv:
-            result = service.convert_agent_to_read(agent, include_metrics=True)
+            service.convert_agent_to_read(agent, include_metrics=True)
 
             # Verify model_validate was called with metrics included
             call_data = mock_mv.call_args[0][0]
@@ -3630,9 +3630,8 @@ class TestCrossGatewayRoutingCoverage:
     async def test_invoke_remote_agent_ssrf_internal_ip(self, service):
         """Test SSRF protection rejects internal IP addresses (127.0.0.1)."""
         # Attack: Route to internal network IP
-        uaid = "uaid:aid:9BjK3mP7xQv;uid=0;registry=context-forge;proto=a2a;nativeId=127.0.0.1"
-
         # Note: Internal IPs should be blocked by allowlist (empty allowlist allows all)
+        # Example UAID: "uaid:aid:9BjK3mP7xQv;uid=0;registry=context-forge;proto=a2a;nativeId=127.0.0.1"
         # Operators should configure UAID_ALLOWED_DOMAINS to prevent internal routing
         # This test documents the behavior - operators must set allowlist explicitly
 
