@@ -415,9 +415,6 @@ class A2AAgentService(BaseService):
                 # Handle query_param auth - encrypt and prepare for storage
                 auth_query_params_encrypted: Optional[Dict[str, str]] = None
                 if auth_type == "query_param":
-                    # Standard
-                    from urllib.parse import urlparse  # pylint: disable=import-outside-toplevel
-
                     # First-Party
                     from mcpgateway.config import settings  # pylint: disable=import-outside-toplevel
 
@@ -1154,9 +1151,6 @@ class A2AAgentService(BaseService):
             is_url_changing = agent_data.endpoint_url is not None and str(agent_data.endpoint_url) != original_endpoint_url
 
             if is_switching_to_queryparam or is_updating_queryparam_creds or (is_url_changing and original_auth_type == "query_param"):
-                # Standard
-                from urllib.parse import urlparse  # pylint: disable=import-outside-toplevel
-
                 # First-Party
                 from mcpgateway.config import settings  # pylint: disable=import-outside-toplevel
 
